@@ -118,7 +118,6 @@ struct ExecMeta {
 struct FatInfo {
     ExecMeta  meta;
     EventKind kind = EventKind::ProcExec;
-
     explicit FatInfo(std::pmr::memory_resource* r) : meta(r) {}
 };
 

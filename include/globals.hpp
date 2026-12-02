@@ -3,24 +3,24 @@
 #include <memory_resource>
 #include <functional>
 #include "graph_struct.hpp"   // PidMap / ExecMap
-
 /* ------------------------------------------------------------------
-   1.  Создаём monotonic_buffer_resource
-       • 8 МБ достаточно, чтобы держать ~200 k процессов +
-         10 k FatInfo без фрагментации.
+   1. Создаём monotonic_buffer_resource с запасом под 100k+ процессов:
+      • 16 МБ для arena_lite (~100k узлов LiteInfo по ~80 Б + бакеты node_map)
+      • 64 МБ для arena_fat  (~100k объектов FatInfo с PMR-строками по ~450-550 Б)
    ------------------------------------------------------------------*/
-inline std::pmr::monotonic_buffer_resource arena_lite{2 * 1024 * 1024};
-inline std::pmr::monotonic_buffer_resource arena_fat {6 * 1024 * 1024};
+inline std::pmr::monotonic_buffer_resource arena_lite{16 * 1024 * 1024};
+inline std::pmr::monotonic_buffer_resource arena_fat {64 * 1024 * 1024};
 
 inline PidMap g_pid_map{
-        1024, std::hash<Pid>{}, std::equal_to<>(),
+        131072, std::hash<Pid>{}, std::equal_to<>(),
         PMR<std::pair<const Pid, LiteInfo>>{ &arena_lite }
 };
 
 inline ExecMap g_exec_map{
-        1024, ExecHash{}, std::equal_to<>(),
+        131072, ExecHash{}, std::equal_to<>(),
         PMR<std::pair<const ExecId, std::shared_ptr<FatInfo>>>{ &arena_fat }
 };
+
 
 /*  Теперь все выделения памяти внутри карт идут через `arena`,
     →  0 malloc/free на горячем пути,

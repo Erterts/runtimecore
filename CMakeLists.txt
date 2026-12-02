@@ -71,5 +71,46 @@ target_link_libraries(${PROJECT_NAME} PRIVATE Boost::unordered simdjson)
 # --------------------------------------------------------------------
 # 2. ЮНИТ-ТЕСТЫ (run_tests.exe)
 # --------------------------------------------------------------------
+add_executable(run_tests tests/unittests.cpp ${CORE_LOGIC_SOURCES})
+
+target_include_directories(run_tests PRIVATE 
+    include
+    ${rapidjson_SOURCE_DIR}/include
+    ${catch2_SOURCE_DIR}/single_include
+)
+
+
+target_link_libraries(run_tests PRIVATE Boost::unordered simdjson)
+
+if(UNIX)
+    target_compile_options(run_tests PRIVATE -O1 -g -fsanitize=address,undefined)
+    target_link_options(run_tests PRIVATE -fsanitize=address,undefined)
+else()
+    target_compile_options(run_tests PRIVATE -O1 -g)
+endif()
+
+include(CTest)
+enable_testing()
+add_test(NAME R3E_UnitTests COMMAND run_tests)
+
+# --------------------------------------------------------------------
+# 3. БЕНЧМАРКИ ПРОИЗВОДИТЕЛЬНОСТИ (run_bench.exe)
+# --------------------------------------------------------------------
+add_executable(run_bench tests/bench_r3e.cpp ${CORE_LOGIC_SOURCES})
+
+target_include_directories(run_bench PRIVATE 
+    include
+    ${rapidjson_SOURCE_DIR}/include
+)
+
+target_link_libraries(run_bench PRIVATE Boost::unordered simdjson)
+
+# Включаем максимальную оптимизацию даже при локальном запуске без явного флага Release
+if(MSVC)
+    target_compile_options(run_bench PRIVATE /O2)
+else()
+    target_compile_options(run_bench PRIVATE -O3 -march=native)
+endif()
+
 
 
