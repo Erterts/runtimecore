@@ -38,11 +38,15 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR non_existent_dir
 )
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
 
+FetchContent_MakeAvailable(Boost simdjson rapidjson Catch2 nlohmann_json)
 
-FetchContent_MakeAvailable(Boost simdjson rapidjson Catch2)
-
-# Общие модули логики (используются и в программе, и в тестах)
+# Общие модули логики (используются во всех таргетах)
 set(CORE_LOGIC_SOURCES
     include/delta_cache.cpp
     include/detect.cpp
@@ -79,7 +83,6 @@ target_include_directories(run_tests PRIVATE
     ${catch2_SOURCE_DIR}/single_include
 )
 
-
 target_link_libraries(run_tests PRIVATE Boost::unordered simdjson)
 
 if(UNIX)
@@ -94,7 +97,7 @@ enable_testing()
 add_test(NAME R3E_UnitTests COMMAND run_tests)
 
 # --------------------------------------------------------------------
-# 3. БЕНЧМАРКИ ПРОИЗВОДИТЕЛЬНОСТИ (run_bench.exe)
+# 3. БАЗОВЫЙ БЕНЧМАРК ЯДРА R3E (run_bench.exe)
 # --------------------------------------------------------------------
 add_executable(run_bench tests/bench_r3e.cpp ${CORE_LOGIC_SOURCES})
 
@@ -105,12 +108,50 @@ target_include_directories(run_bench PRIVATE
 
 target_link_libraries(run_bench PRIVATE Boost::unordered simdjson)
 
-# Включаем максимальную оптимизацию даже при локальном запуске без явного флага Release
 if(MSVC)
     target_compile_options(run_bench PRIVATE /O2)
 else()
     target_compile_options(run_bench PRIVATE -O3 -march=native)
 endif()
 
+# --------------------------------------------------------------------
+# 4. ОБЩИЙ СТЕНД СРАВНЕНИЯ С НАИВНЫМ ПОДХОДОМ (run_nockout_bench.exe)
+#    Макрос препроцессора: -DNOCKOUT_BENCH
+# --------------------------------------------------------------------
+add_executable(run_nockout_bench tests/bench_ablation.cpp ${CORE_LOGIC_SOURCES})
 
+target_compile_definitions(run_nockout_bench PRIVATE NOCKOUT_BENCH)
 
+target_include_directories(run_nockout_bench PRIVATE 
+    include
+    ${rapidjson_SOURCE_DIR}/include
+)
+
+target_link_libraries(run_nockout_bench PRIVATE Boost::unordered simdjson nlohmann_json::nlohmann_json)
+
+if(MSVC)
+    target_compile_options(run_nockout_bench PRIVATE /O2)
+else()
+    target_compile_options(run_nockout_bench PRIVATE -O3 -march=native)
+endif()
+
+# --------------------------------------------------------------------
+# 5. ПОФАКТОРНЫЙ СТЕНД ОТКЛЮЧЕНИЯ ФИЧ (run_compare_bench.exe)
+#    Макрос препроцессора: -DBENCH
+# --------------------------------------------------------------------
+add_executable(run_compare_bench tests/compare_bench.cpp ${CORE_LOGIC_SOURCES})
+
+target_compile_definitions(run_compare_bench PRIVATE BENCH)
+
+target_include_directories(run_compare_bench PRIVATE 
+    include
+    ${rapidjson_SOURCE_DIR}/include
+)
+
+target_link_libraries(run_compare_bench PRIVATE Boost::unordered simdjson nlohmann_json::nlohmann_json)
+
+if(MSVC)
+    target_compile_options(run_compare_bench PRIVATE /O2)
+else()
+    target_compile_options(run_compare_bench PRIVATE -O3 -march=native)
+endif()
