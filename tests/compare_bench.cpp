@@ -257,7 +257,66 @@ struct FullGraphDumpExport {
         return dump.size();
     }
 };
-// 5. ПОЛИТИКИ ПОТОЧНОСТИ И ДЕТЕКТА (ExecutionPolicy: 1 Worker vs 3 Workers)
+
+// ============================================================================
+// 5. ПОЛИТИКИ РАСПРОСТРАНЕНИЯ РИСКА (PropagationPolicy: Iterative Array BFS vs Recursive DFS)
+// ============================================================================
+
+// Эталон R3E: Итеративный BFS на стековом std::array + интрузивный список first_child/next_sibling
+struct R3EIterativeArrayBfs {
+    static constexpr const char* name = "Iterative Array BFS (R3E)";
+
+    void propagate(Pid root, RuleId rule_id, PidMap& map) {
+        apply_risk_flag(root, rule_id, map);
+    }
+};
+struct RecursiveVectorDfs {
+    static constexpr const char* name = "Recursive Vector DFS (Heap)";
+
+    void dfs_step(Pid cur, Pid root, PidMap& map, std::size_t depth) {
+        if (cur == 0 || depth > 2048) return; // Защита от падения стека на сверхглубоких деревьях
+
+        std::vector<Pid> children_vec; // Типичная динамическая аллокация списка детей в классическом DFS
+        {
+            std::shared_lock rl(g_pid_mtx);
+            auto it = map.find(cur);
+            if (it == map.end()) return;
+
+            LiteInfo& info = it->second;
+            if (cur != root) {
+                const Flag old = info.flag.load(std::memory_order_relaxed);
+                if (old == Flag::InRisk || old == Flag::Compromised) return;
+                info.flag.store(Flag::InRisk, std::memory_order_relaxed);
+                g_delta.register_event(make_event(info, /*is_new=*/false));
+            }
+
+            for (Pid ch = info.first_child; ch != 0; ) {
+                auto cit = map.find(ch);
+                if (cit == map.end()) break;
+                children_vec.push_back(ch);
+                ch = cit->second.next_sibling;
+            }
+        }
+
+        for (Pid ch : children_vec) {
+            dfs_step(ch, root, map, depth + 1);
+        }
+    }
+
+    void propagate(Pid root, RuleId rule_id, PidMap& map) {
+        if (root == 0) return;
+        {
+            std::shared_lock rl(g_pid_mtx);
+            auto it = map.find(root);
+            if (it == map.end()) return;
+            it->second.flag.store(Flag::Compromised, std::memory_order_relaxed);
+            it->second.rule_bits.fetch_or(1u << static_cast<uint8_t>(rule_id), std::memory_order_relaxed);
+            g_delta.register_event(make_event(it->second, /*is_new=*/false));
+        }
+        dfs_step(root, root, map, 0);
+    }
+};
+// 6. ПОЛИТИКИ ПОТОЧНОСТИ И ДЕТЕКТА (ExecutionPolicy: 1 Worker vs 3 Workers)
 // ============================================================================
 
 // Вспомогательный lock-free SPSC-канал индексов для передачи задач между воркерами без мьютексов
@@ -306,13 +365,13 @@ inline void populate_aux_for_detect(Pid pid, ExecId exec_id, AuxState& aux) {
 struct R3EMultiWorkerPipeline {
     static constexpr const char* name = "3 Workers + Split Detect (R3E)";
 
-    template <typename Parser, typename Storage, typename Timer, typename Exporter>
+    template <typename Parser, typename Storage, typename Timer, typename Exporter, typename Propagator>
     RunReport execute(const std::string& label, const std::vector<std::string>& raw_lines, double total_mb) {
         Parser   parser;
         Storage  storage;
         Timer    timer;
         Exporter exporter;
-
+        Propagator propagator;
         storage.reset();
         timer.reset();
         exporter.reset();
@@ -365,7 +424,8 @@ struct R3EMultiWorkerPipeline {
                         populate_aux_for_detect(pid, storage.map_ref()[pid].exec_id, aux);
                         for (const auto& [fn, rule_id] : DETECT_DEEP) {
                             if (fn(pid, storage.map_ref(), g_exec_map, aux)) {
-                                apply_risk_flag(pid, rule_id, storage.map_ref());
+                                propagator.propagate(pid, rule_id, storage.map_ref());
+
                             }
                         }
                     }
@@ -399,7 +459,8 @@ struct R3EMultiWorkerPipeline {
                 // Выполняем только 3 быстрых топологических правила без блокировки на строки
                 for (const auto& [fn, rule_id] : DETECT_LITE) {
                     if (fn(info.pid, storage.map_ref(), g_exec_map, hot_aux)) {
-                        apply_risk_flag(info.pid, rule_id, storage.map_ref());
+                        propagator.propagate(info.pid, rule_id, storage.map_ref());
+
                     }
                 }
 
@@ -443,12 +504,14 @@ struct R3EMultiWorkerPipeline {
 struct SingleWorkerMonolith {
     static constexpr const char* name = "1 Worker Monolith (No Split)";
 
-    template <typename Parser, typename Storage, typename Timer, typename Exporter>
+    template <typename Parser, typename Storage, typename Timer, typename Exporter, typename Propagator>
     RunReport execute(const std::string& label, const std::vector<std::string>& raw_lines, double total_mb) {
         Parser   parser;
         Storage  storage;
         Timer    timer;
         Exporter exporter;
+        Propagator propagator;
+
 
         storage.reset();
         timer.reset();
@@ -477,13 +540,15 @@ struct SingleWorkerMonolith {
 
                 for (const auto& [fn, rule_id] : DETECT_LITE) {
                     if (fn(info.pid, storage.map_ref(), g_exec_map, aux)) {
-                        apply_risk_flag(info.pid, rule_id, storage.map_ref());
+                        propagator.propagate(info.pid, rule_id, storage.map_ref());
+
                     }
                 }
                 populate_aux_for_detect(info.pid, info.exec_id, aux);
                 for (const auto& [fn, rule_id] : DETECT_DEEP) {
                     if (fn(info.pid, storage.map_ref(), g_exec_map, aux)) {
-                        apply_risk_flag(info.pid, rule_id, storage.map_ref());
+                        propagator.propagate(info.pid, rule_id, storage.map_ref());
+
                     }
                 }
             }
@@ -515,8 +580,9 @@ struct SingleWorkerMonolith {
     }
 };
 
+
 // ============================================================================
-// 6. ТОЧКА ВХОДА СТЕНДА (#ifdef BENCH)
+// 7. ТОЧКА ВХОДА СТЕНДА (#ifdef BENCH)
 // ============================================================================
 
 #ifdef BENCH
@@ -545,48 +611,53 @@ int main(int argc, char** argv) {
     const double total_mb = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
     std::vector<RunReport> reports;
     (void)R3EMultiWorkerPipeline{}.execute<
-        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport
+        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport, R3EIterativeArrayBfs
     >("warmup", raw_lines, total_mb);
     // 0. Эталон R3E (все 5 архитектурных решений включены)
     reports.push_back(R3EMultiWorkerPipeline{}.execute<
-        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport>("0. R3E Full (Все 5 решений)", raw_lines, total_mb));
+        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport, R3EIterativeArrayBfs>("0. R3E Full (Все 5 решений)", raw_lines, total_mb));
 
     // 1. Отключаем только Two-Stage SIMD -> полный DOM nlohmann::json
     reports.push_back(R3EMultiWorkerPipeline{}.execute<
-        NlohmannFullDomParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport
+        NlohmannFullDomParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport,R3EIterativeArrayBfs
     >("1. Без SIMD (nlohmann Full DOM)", raw_lines, total_mb));
 
     // 2. Отключаем только PMR + Boost -> стандартная std::unordered_map в куче
     reports.push_back(R3EMultiWorkerPipeline{}.execute<
-        R3ETwoStageSimdParser, StdHeapStorage, R3EWheelTimer, R3EDeltaExport
+        R3ETwoStageSimdParser, StdHeapStorage, R3EWheelTimer, R3EDeltaExport,R3EIterativeArrayBfs
     >("2. Без PMR (std::unordered_map)", raw_lines, total_mb));
 
     // 3. Отключаем только Bucket-Wheel -> линейный проход Sweep O(N)
     reports.push_back(R3EMultiWorkerPipeline{}.execute<
-        R3ETwoStageSimdParser, R3EPmrStorage, LinearSweepTimer, R3EDeltaExport
+        R3ETwoStageSimdParser, R3EPmrStorage, LinearSweepTimer, R3EDeltaExport, R3EIterativeArrayBfs
     >("3. Без Wheel (Linear Sweep)", raw_lines, total_mb));
 
     // 4. Отключаем только DeltaCache -> полный дамп графа каждые 100 мс
     reports.push_back(R3EMultiWorkerPipeline{}.execute<
-        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, FullGraphDumpExport
+        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, FullGraphDumpExport, R3EIterativeArrayBfs
     >("4. Без DeltaCache (Full Dump)", raw_lines, total_mb));
 
     // 5. Отключаем только 3 воркера и разделение детекта -> 1 монолитный поток
     reports.push_back(SingleWorkerMonolith{}.execute<
-        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport
+        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport, R3EIterativeArrayBfs
     >("5. Без 3 воркеров (1-Thread Monolith)", raw_lines, total_mb));
+        // 6. Отключаем только Итеративный BFS на стеке -> ставим Рекурсивный DFS с std::vector
+    reports.push_back(R3EMultiWorkerPipeline{}.execute<
+        R3ETwoStageSimdParser, R3EPmrStorage, R3EWheelTimer, R3EDeltaExport, RecursiveVectorDfs
+    >("6. Без Stack BFS (Recursive DFS)", raw_lines, total_mb));
+
 
         // Вывод итоговой таблицы деградации
     std::cout << "====================================================================================================\n";
     std::cout << " ПОФАКТОРНЫЙ АНАЛИЗ (ABLATION STUDY) — Вклад каждого из 5 решений R3E\n";
     std::cout << "====================================================================================================\n";
-        std::cout << std::left << std::setw(38) << "Конфигурация конвейера"
-              << std::setw(13) << "Общее время"
-              << std::setw(13) << "p50 приёма"
-              << std::setw(13) << "p99 приёма"
-              << std::setw(14) << "Max (пик)"
-              << std::setw(13) << "Скорость"
-              << "Трафик UI\n";
+        std::cout << std::left << std::setw(38) << "Конфигурация конвейера            "
+              << std::setw(13) << "Общее время  "
+              << std::setw(13) << "p50 приёма  "
+              << std::setw(13) << "p99 приёма  "
+              << std::setw(14) << "Max (пик)  "
+              << std::setw(13) << "Скорость  "
+              << "Трафик UI\n  ";
     std::cout << std::string(118, '-') << "\n";
 
     for (const auto& r : reports) {

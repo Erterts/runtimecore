@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <shared_mutex>
-
+#include <unordered_set>
 // Подключаем реальные модули ядра R3E
 #include "globals.hpp"
 #include "graph_struct.hpp"
@@ -20,7 +20,7 @@
 #include "delta_cache.hpp"
 
 // TODO [STEP 0]: Подключить библиотеку эталонного DOM-парсера (nlohmann/json) через CMake FetchContent
-// #include <nlohmann/json.hpp>
+#include <nlohmann/json.hpp>
 
 // Глобальные объекты ядра R3E (при изолированной сборке стенда)
 std::shared_mutex g_pid_mtx;
@@ -90,60 +90,159 @@ StepMetrics benchmark_distribution(std::size_t count, double total_mb, StepFn&& 
 
 // 1. Парсинг: nlohmann::json (DOM в куче) против R3E Two-Stage simdjson
 bool parse_naive_dom(const std::string& raw_json, NaiveNode& out_node) {
-    // TODO [FUNC 1]: Реализовать разбор строки через nlohmann::json::parse(raw_json, nullptr, false).
-    // Извлечь pid, ppid, time, exec_id, binary, cwd в поля NaiveNode.
-    // Ожидаемый эффект: на 15-25x медленнее jp::parse_lite из-за аллокаций DOM-дерева.
-    (void)raw_json;
-    (void)out_node;
-    return false;
+    const auto j = nlohmann::json::parse(raw_json, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return false;
+
+    const nlohmann::json* ev = nullptr;
+    if (j.contains("process_exec")) {
+        ev = &j["process_exec"];
+    } else if (j.contains("process_kprobe")) {
+        ev = &j["process_kprobe"];
+    } else if (j.contains("process_exit")) {
+        ev = &j["process_exit"];
+    } else {
+        return false;
+    }
+
+    if (!ev->contains("process") || !(*ev)["process"].is_object()) return false;
+    const auto& proc = (*ev)["process"];
+
+    out_node.pid = proc.value("pid", static_cast<Pid>(0));
+    if (out_node.pid == 0) return false;
+
+    if (ev->contains("parent") && (*ev)["parent"].is_object()) {
+        out_node.ppid = (*ev)["parent"].value("pid", static_cast<Pid>(0));
+    }
+
+    static int64_t seq_ts = 1'000'000;
+    out_node.ts = ++seq_ts;
+
+    if (proc.contains("docker") && proc["docker"].is_string()) {
+        const std::string docker_id = proc["docker"].get<std::string>();
+        if (!docker_id.empty()) {
+            out_node.container_hash = std::hash<std::string>{}(docker_id);
+        }
+    }
+
+    out_node.exec_id = proc.value("exec_id", std::string{});
+    out_node.binary  = proc.value("binary", std::string{});
+    out_node.cwd     = proc.value("cwd", std::string{});
+    out_node.flag    = Flag::Clean;
+    return true;
 }
 
 // 2. Вставка и связывание графа: std::unordered_map + std::vector против PMR + node_map + intrusive list
 bool upsert_naive_graph(const NaiveNode& pkt, NaiveGraph& graph) {
-    // TODO [FUNC 2]: Реализовать вставку в std::unordered_map без PMR-арены:
-    // - Найти/создать узел pkt.pid;
-    // - При отсутствии родителя pkt.ppid создать Stub (Flag::TEMP_LAGGING);
-    // - Добавить pkt.pid в вектор parent.children.push_back(pkt.pid) (динамическая аллокация!).
-    (void)pkt;
-    (void)graph;
-    return false;
+    if (pkt.pid == 0) return false;
+
+    const Pid safe_ppid = (pkt.ppid == pkt.pid) ? 0 : pkt.ppid;
+    auto [it, inserted] = graph.try_emplace(pkt.pid);
+    NaiveNode& node = it->second;
+
+    const bool was_stub = (!inserted && node.flag == Flag::TEMP_LAGGING);
+    if (!inserted && !was_stub && node.exec_id == pkt.exec_id) {
+        node.ts = pkt.ts;
+        return false; // Дубликат события
+    }
+
+    node.pid            = pkt.pid;
+    node.ppid           = safe_ppid;
+    node.ts             = pkt.ts;
+    node.container_hash = pkt.container_hash;
+    node.exec_id        = pkt.exec_id;
+    node.binary         = pkt.binary;
+    node.cwd            = pkt.cwd;
+    node.flag           = Flag::Clean;
+
+    if (safe_ppid != 0) {
+        auto [pit, p_inserted] = graph.try_emplace(safe_ppid);
+        NaiveNode& parent = pit->second;
+        if (p_inserted) {
+            parent.pid  = safe_ppid;
+            parent.ts   = pkt.ts;
+            parent.flag = Flag::TEMP_LAGGING;
+        }
+        // Классическое добавление в std::vector в системной куче
+        parent.children.push_back(pkt.pid);
+        if (parent.flag == Flag::Compromised || parent.flag == Flag::InRisk) {
+            node.flag = Flag::InRisk;
+        }
+    }
+
+    return inserted || was_stub;
 }
 
 // 3. Очистка протухших Stub-узлов: Линейный Sweep O(N) против StubWheel O(1)
 std::size_t sweep_naive_stubs(int64_t now_ms, NaiveGraph& graph) {
-    // TODO [FUNC 3]: Реализовать классический линейный обход всей хэш-таблицы (for (auto& [pid, node] : graph)):
-    // - Если node.flag == Flag::TEMP_LAGGING и (now_ms - node.ts >= config::STUB_LAG_MS),
-    //   перевести в Flag::Orphan.
-    // Ожидаемый эффект: резкие скачки p99-задержки при росте графа до 30k-100k узлов.
-    (void)now_ms;
-    (void)graph;
-    return 0;
+    std::size_t expired = 0;
+    for (auto& [pid, node] : graph) {
+        if (node.flag == Flag::TEMP_LAGGING && (now_ms - node.ts) >= config::STUB_LAG_MS) {
+            node.flag = Flag::Orphan;
+            ++expired;
+        }
+    }
+    return expired;
 }
 
 // 4. Распространение риска: Классический BFS с очередью std::queue и std::vector<Pid>
 std::size_t bfs_naive_risk(Pid root, NaiveGraph& graph) {
-    // TODO [FUNC 4]: Реализовать стандартный BFS через std::queue<Pid> и обход вектора node.children:
-    // - Пометить root как Flag::Compromised, всех достижимых потомков как Flag::InRisk;
-    // - Ограничить обход config::RISK_PROP_LIMIT и защититься от циклов.
-    (void)root;
-    (void)graph;
-    return 0;
+    auto root_it = graph.find(root);
+    if (root == 0 || root_it == graph.end()) return 0;
+
+    root_it->second.flag = Flag::Compromised;
+
+    std::queue<Pid> q;
+    std::unordered_set<Pid> visited;
+    q.push(root);
+    visited.insert(root);
+
+    std::size_t marked = 1;
+    while (!q.empty() && marked < config::RISK_PROP_LIMIT) {
+        const Pid cur = q.front();
+        q.pop();
+
+        auto it = graph.find(cur);
+        if (it == graph.end()) continue;
+
+        if (cur != root) {
+            it->second.flag = Flag::InRisk;
+            ++marked;
+        }
+
+        for (Pid ch : it->second.children) {
+            if (visited.insert(ch).second) {
+                q.push(ch);
+            }
+        }
+    }
+    return marked;
 }
 
 // 5. Сериализация состояния на фронтенд: Полный дамп графа против инкрементального DeltaCache
 std::string export_naive_full_dump(const NaiveGraph& graph) {
-    // TODO [FUNC 5]: Сформировать полный JSON-снимок всех узлов и рёбер текущего графа
-    // (имитация классического REST/WebSocket поллинга без инкрементальных дельт).
-    // Ожидаемый эффект: объём трафика в 100-200x больше, чем у DeltaCache.
-    (void)graph;
-    return "{}";
+    std::string dump;
+    dump.reserve(graph.size() * 80 + 32);
+    dump += "{\"nodes\":[";
+
+    bool first = true;
+    for (const auto& [pid, node] : graph) {
+        if (!first) dump += ',';
+        first = false;
+        dump += "{\"id\":" + std::to_string(pid)
+             + ",\"ppid\":" + std::to_string(node.ppid)
+             + ",\"flag\":" + std::to_string(static_cast<int>(node.flag))
+             + ",\"bin\":\"" + node.binary + "\"}";
+    }
+    dump += "]}";
+    return dump;
 }
+
 
 // ============================================================================
 // БЛОК 3. ТОЧКА ВХОДА СТЕНДА (ОБЁРНУТА В #ifdef BENCH)
 // ============================================================================
 
-#ifdef BENCH
+#ifdef  NOCKOUT_BENCH
 int main(int argc, char** argv) {
     const std::string log_path = (argc > 1) ? argv[1] : "logs/bench_100k.jsonl";
 
@@ -205,7 +304,7 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < naive_events.size(); i += 500) {
         naive_traffic_bytes += export_naive_full_dump(naive_graph).size();
     }
-
+    g_pid_map.clear(); g_exec_map.clear(); g_delta.clear(); g_delta.set_period(100);
     // ------------------------------------------------------------------------
     // КОНВЕЙЕР Б: R3E CORE (Твоя оптимизированная архитектура)
     // ------------------------------------------------------------------------
@@ -241,26 +340,47 @@ int main(int argc, char** argv) {
             r3e_traffic_bytes += delta_buf.size();
         }
     }
+    // Собираем 100 реальных PID с потомками для сравнения BFS (std::queue + vector vs Stack Array + Intrusive)
+std::vector<Pid> attack_roots;
+for (const auto& [pid, node] : g_pid_map) {
+    if (pid != 0 && node.first_child != 0) {
+        attack_roots.push_back(pid);
+        if (attack_roots.size() >= 100) break;
+    }
+}
+
+const auto m_naive_bfs = benchmark_distribution(attack_roots.size(), 0.0, [&](std::size_t i) {
+    bfs_naive_risk(attack_roots[i], naive_graph);
+});
+
+const auto m_r3e_bfs = benchmark_distribution(attack_roots.size(), 0.0, [&](std::size_t i) {
+    apply_risk_flag(attack_roots[i], RuleId::ReverseShell, g_pid_map);
+});
+
 
     // ------------------------------------------------------------------------
 // СВОДНАЯ ТАБЛИЦА СРАВНЕНИЯ (p50 / p99 / Ускорение)
 // ------------------------------------------------------------------------
 auto print_row = [](const std::string& stage, const StepMetrics& base, const StepMetrics& opt) {
-const double speedup_p99 = (opt.p99_ns > 0.0) ? (base.p99_ns / opt.p99_ns) : 0.0;
-std::cout << std::left << std::setw(34) << stage
-<< " | Base p50/p99: " << std::setw(8) << static_cast(base.p50_ns) << " / "
-<< std::setw(10) << static_cast(base.p99_ns) << " нс"
-<< " | R3E p50/p99: " << std::setw(7) << static_cast(opt.p50_ns) << " / "
-<< std::setw(8) << static_cast(opt.p99_ns) << " нс"
-<< " | Ускорение (p99): " << std::fixed << std::setprecision(1) << speedup_p99 << "x\n";
+    const double speedup_p99 = (opt.p99_ns > 0.0) ? (base.p99_ns / opt.p99_ns) : 0.0;
+    std::cout << std::left << std::setw(34) << stage
+              << " | Base p50/p99: " << std::setw(8) << static_cast<long long>(base.p50_ns) << " / "
+              << std::setw(10) << static_cast<long long>(base.p99_ns) << " нс"
+              << " | R3E p50/p99: " << std::setw(7) << static_cast<long long>(opt.p50_ns) << " / "
+              << std::setw(8) << static_cast<long long>(opt.p99_ns) << " нс"
+              << " | Ускорение (p99): " << std::fixed << std::setprecision(1) << speedup_p99 << "x\n";
 };
+
 print_row("1. Парсинг JSON (DOM vs SIMD)",   m_naive_parse,  m_r3e_parse);
 print_row("2. Вставка в граф (Heap vs PMR)",  m_naive_upsert, m_r3e_upsert);
 print_row("3. Таймер Stub (Sweep vs Wheel)",  m_naive_sweep,  m_r3e_wheel);
-std::cout << "\n4. Сравнение трафика на фронтенд: Full Dump = "
-<< (naive_traffic_bytes / (1024 * 1024)) << " МБ vs R3E DeltaCache = "
-<< (r3e_traffic_bytes / 1024) << " КБ\n";
+print_row("4. Обход риска (Queue vs Array)",   m_naive_bfs,    m_r3e_bfs);
+
+std::cout << "\n5. Сравнение трафика на фронтенд: Full Dump = "
+          << (naive_traffic_bytes / (1024 * 1024)) << " МБ vs R3E DeltaCache = "
+          << (r3e_traffic_bytes / 1024) << " КБ\n";
 std::cout << "========================================================================================\n";
+
 return 0;
 }
 #endif // BENCH
