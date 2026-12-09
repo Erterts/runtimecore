@@ -149,6 +149,25 @@ target_include_directories(run_compare_bench PRIVATE
 )
 
 target_link_libraries(run_compare_bench PRIVATE Boost::unordered simdjson nlohmann_json::nlohmann_json)
+# --------------------------------------------------------------------
+# 6. ПОТОКОВЫЙ СТЕНД (Open-Loop 10 000 events/sec: run_stream_bench.exe)
+# --------------------------------------------------------------------
+add_executable(run_stream_bench tests/stream_bench.cpp ${CORE_LOGIC_SOURCES})
+
+target_compile_definitions(run_stream_bench PRIVATE STREAM_BENCH)
+
+target_include_directories(run_stream_bench PRIVATE 
+    include
+    ${rapidjson_SOURCE_DIR}/include
+)
+
+target_link_libraries(run_stream_bench PRIVATE Boost::unordered simdjson nlohmann_json::nlohmann_json)
+
+if(MSVC)
+    target_compile_options(run_stream_bench PRIVATE /O2)
+else()
+    target_compile_options(run_stream_bench PRIVATE -O3 -march=native)
+endif()
 
 if(MSVC)
     target_compile_options(run_compare_bench PRIVATE /O2)
