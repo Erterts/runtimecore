@@ -466,7 +466,7 @@ public:
 
 #ifdef STREAM_BENCH
 int main(int argc, char** argv) {
-    const std::string log_path = (argc > 1) ? argv[1] : "logs/bench_100k.jsonl";
+    const std::string log_path = (argc > 1) ? argv[1] : "tests/bench_100k.jsonl";
     const int rate_ev_s        = (argc > 2) ? std::stoi(argv[2]) : 10'000;
     const int duration_s       = (argc > 3) ? std::stoi(argv[3]) : 5; // 5 сек * 10k = 50 000 событий на движок
 
